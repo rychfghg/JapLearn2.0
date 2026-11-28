@@ -33,6 +33,11 @@ import japlearn.demo.Entity.GuidedPhraseDailyPractice;
 import japlearn.demo.Entity.ReplyCoachChapter;
 import japlearn.demo.Entity.DialogueRelayProgress;
 import japlearn.demo.Entity.SituationalRun;
+import japlearn.demo.Entity.LessonQuizAttempt;
+import japlearn.demo.Entity.StudentProgress;
+import japlearn.demo.Repository.LessonQuizAttemptRepository;
+import japlearn.demo.Repository.StudentProgressRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import japlearn.demo.Repository.ClassesRepository;
 import japlearn.demo.Repository.DialogueRelayProgressRepository;
 import japlearn.demo.Repository.SituationalQuestionRepository;
@@ -55,7 +60,7 @@ import japlearn.demo.Repository.UserRepository;
 @Service
 public class SmartGoalsService {
 
-    public static final String METHOD_VERSION = "smart-eval-v2";
+    public static final String METHOD_VERSION = "smart-eval-v3";
     private static final ZoneId ZONE = ZoneId.of("Asia/Manila");
     /** A Talk with Sumi turn counts as a correct response when it is in Japanese and its context score reaches this. */
     public static final int SUMI_CONTEXT_PASS = 70;
@@ -73,6 +78,12 @@ public class SmartGoalsService {
     public static final List<String> COMPLETION_ACTIVITIES = List.of("RECOGNITION", "EXPRESSION_MATCH", "POLITENESS",
             "REPLY_COACH", "RESPONSE_RUSH", "DIALOGUE_RELAY", "TALK_WITH_SUMI", "GUIDED_PHRASE");
     private static final Set<String> ALL_SOURCES = Set.copyOf(COMPLETION_ACTIVITIES);
+    /** Also count toward task completion when all modules are selected: classic games and lessons (saved only when finished). */
+    public static final List<String> EXTRA_ACTIVITIES = List.of("QUACKAMOLE", "QUACKMAN", "QUACKSLATE", "LESSONS");
+    private static final Map<String, String> EXTRA_LABEL = Map.of("QUACKAMOLE", "Quack-a-Mole", "QUACKMAN", "Quackman",
+            "QUACKSLATE", "QuackSlate", "LESSONS", "Lessons");
+    /** Activity durations longer than this are treated as left open (not active play) and left out of completion times. */
+    private static final int MAX_ACTIVE_SECONDS = 3600;
     private static final Map<String, Set<String>> MODULES = Map.of(
             "QUACKSITUATE", Set.of("RECOGNITION", "EXPRESSION_MATCH", "POLITENESS"),
             "QUACKRESPONSE", Set.of("REPLY_COACH", "RESPONSE_RUSH", "DIALOGUE_RELAY"),
@@ -89,7 +100,9 @@ public class SmartGoalsService {
             "SMART 3 uses QuackSituate Politeness plus Reply Coach questions an admin has explicitly tagged as politeness. Expression Match and Response Rush do not store per-question answers, so their items cannot be tagged and are not counted.",
             "Unfinished runs count: when a student's first attempt was never finished, the questions they actually answered before stopping are scored as correct or incorrect. Questions they never reached are not counted either way. Answers from unfinished runs are reported separately.",
             "Students without any records are 'No participation' and are not counted as zero.",
-            "Completion = activities completed / (8 communication activities x eligible students) x 100: Ahiru Rescue, Expression Match, Politeness, Reply Coach, Response Rush, Dialogue Relay, Talk with Sumi and Guided Phrase Practice. Each activity counts once per student when finished at least once in the period.",
+            "Task completion rate = students who completed at least one activity / eligible students x 100. Any finished activity counts: Ahiru Rescue, Expression Match, Politeness, Reply Coach, Response Rush, Dialogue Relay, Talk with Sumi, Guided Phrase Practice, Quack-a-Mole, Quackman, QuackSlate or a lesson.",
+            "Per-activity completion rate = finished attempts / (finished + unfinished attempts) x 100, for activities that save unfinished attempts. Classic games and lessons are saved only when finished, so their rate is not shown.",
+            "Completion time uses only records that store both a start and an end, or a duration: Reply Coach (start to finish), Talk with Sumi and Guided Phrase Practice (session duration). Times longer than 60 minutes are treated as left open and excluded. Other activities save only the finish time, so their completion time is 'Not recorded', never zero.",
             "An activity is completed only from finished game progress records (QuackSituate runs marked completed, Reply Coach chapters marked COMPLETED, finished Response Rush and Dialogue Relay runs, Talk with Sumi sessions with at least one learner turn, completed Guided Phrase sessions). Started-but-unfinished activities count as not completed. Questionnaire answers are never used.",
             "A goal shows 'Insufficient Data' when its denominator is 0.");
 
@@ -106,6 +119,8 @@ public class SmartGoalsService {
     private final SituationalRunRepository situationalRuns;
     private final DialogueRelayProgressRepository relayProgress;
     private final SituationalQuestionRepository situationalQuestions;
+    @Autowired(required = false) private LessonQuizAttemptRepository lessonQuizzes;
+    @Autowired(required = false) private StudentProgressRepository studentProgress;
 
     public SmartGoalsService(UserRepository users, StudentRepository students, ClassesRepository classes,
             SituationalAttemptRepository situational, ReplyCoachAttemptRepository replyCoach, ScoreRepository scores,
@@ -564,33 +579,56 @@ public class SmartGoalsService {
             }
         }
 
-        // ---- SMART 4: completion of the 8 communication activities (no assignments)
+        // ---- SMART 4: task completion. A student has completed a task after finishing ANY activity:
+        // a communication activity, a classic game (Quack-a-Mole, Quackman, QuackSlate) or a lesson.
         List<GuidedPhraseDailyPractice> guided = sources.contains("GUIDED_PHRASE") ? guidedPractice.findAll() : List.of();
         read.put("guided_phrase_daily_practices", guided.size());
         Map<String, List<GuidedPhraseDailyPractice>> guidedByStudent = groupByEmail(guided, GuidedPhraseDailyPractice::getEmail, cohort);
         Map<String, List<ReplyCoachAttempt>> coachAll = groupByEmail(coach, ReplyCoachAttempt::getEmail, cohort);
-        List<String> activities = COMPLETION_ACTIVITIES.stream().filter(sources::contains).toList();
-        int completedTotal = 0, startedTotal = 0;
+        boolean allModules = sources.equals(ALL_SOURCES);
+        List<String> activities = new ArrayList<>(COMPLETION_ACTIVITIES.stream().filter(sources::contains).toList());
+        if (allModules) activities.addAll(EXTRA_ACTIVITIES);
+        List<QuackTalkSession> sessionList = needTalk ? talks : quackTalk.findAll();
+        Map<String, List<QuackTalkSession>> sessionsAll = groupByEmail(sessionList == null ? List.of() : sessionList, QuackTalkSession::getEmail, cohort);
+        List<LessonQuizAttempt> quizzes = allModules && lessonQuizzes != null ? lessonQuizzes.findAll() : List.of();
+        read.put("lesson_quiz_attempts", quizzes.size());
+        Map<String, List<LessonQuizAttempt>> quizByStudent = groupByEmail(quizzes, LessonQuizAttempt::getStudentEmail, cohort);
+        Map<String, StudentProgress> progressByStudent = new java.util.HashMap<>();
+        if (allModules && studentProgress != null)
+            for (StudentProgress sp : studentProgress.findAll()) {
+                if (sp.getEmail() == null) continue;
+                String k = sp.getEmail().trim().toLowerCase(Locale.ROOT);
+                if (cohort.containsKey(k)) progressByStudent.put(k, sp);
+            }
+        Map<String, int[]> studentCounts = new LinkedHashMap<>(); // activity -> {students completed, students started only}
+        for (String key : activities) studentCounts.put(key, new int[2]);
+        int completedTotal = 0, startedTotal = 0, studentsCompletedAny = 0;
         Instant lastCompletion = null;
         int studentsWithAnyRecord = 0;
         for (StudentRow row : cohort.values()) {
             boolean any = false;
             for (String key : activities) {
-                Instant done = completedAt(key, row.email, from, to, sitByStudent, coachAll, scoresByStudent, talksByStudent, guidedByStudent);
+                boolean extra = EXTRA_ACTIVITIES.contains(key);
+                Instant done = extra ? extraCompletedAt(key, row.email, from, to, scoresByStudent, quizByStudent)
+                        : completedAt(key, row.email, from, to, sitByStudent, coachAll, scoresByStudent, talksByStudent, guidedByStudent);
+                boolean undatedLesson = done == null && key.equals("LESSONS") && from == null && to == null
+                        && lessonProgressDone(progressByStudent.get(row.email));
                 String status;
-                if (done != null) {
+                if (done != null || undatedLesson) {
                     status = "COMPLETED";
                     row.activitiesCompleted++;
                     completedTotal++;
-                    if (lastCompletion == null || done.isAfter(lastCompletion)) lastCompletion = done;
-                } else if (started(key, row.email, from, to, sitByStudent, coachAll, scoresByStudent, talksByStudent, guidedByStudent, openRush)
-                        || startedUnfinished(key, row.email, from, to, runsByStudent, openRelay)) {
+                    studentCounts.get(key)[0]++;
+                    if (done != null && (lastCompletion == null || done.isAfter(lastCompletion))) lastCompletion = done;
+                } else if (!extra && (started(key, row.email, from, to, sitByStudent, coachAll, scoresByStudent, talksByStudent, guidedByStudent, openRush)
+                        || startedUnfinished(key, row.email, from, to, runsByStudent, openRelay))) {
                     status = "STARTED";
                     row.incompleteActivities++;
                     startedTotal++;
+                    studentCounts.get(key)[1]++;
                 } else status = "NOT_STARTED";
                 if (!status.equals("NOT_STARTED")) any = true;
-                Area act = areas.computeIfAbsent("SMART4", k -> new LinkedHashMap<>()).computeIfAbsent(SOURCE_LABEL.get(key), k -> new Area());
+                Area act = areas.computeIfAbsent("SMART4", k -> new LinkedHashMap<>()).computeIfAbsent(label(key), k -> new Area());
                 act.total++;
                 if (status.equals("COMPLETED")) { act.correct++; act.students.add(row.email); }
                 if (status.equals("STARTED")) act.started++;
@@ -601,8 +639,11 @@ public class SmartGoalsService {
                 row.activityStatus.add(item);
             }
             if (any) studentsWithAnyRecord++;
+            if (row.activitiesCompleted > 0) studentsCompletedAny++;
         }
-        int expected = activities.size() * cohort.size();
+        int expected = cohort.size();
+        List<Map<String, Object>> completionActivities = completionDetails(activities, cohort, from, to, sitByStudent, runsByStudent,
+                coachAll, scoresByStudent, openRush, openRelay, sessionsAll, quizByStudent, studentCounts);
 
         // ---- cohort totals
         int eligible = cohort.size();
@@ -623,23 +664,25 @@ public class SmartGoalsService {
 
         Map<String, Object> g4 = new LinkedHashMap<>();
         g4.put("key", "SMART4");
-        g4.put("name", "Communication Activity Completion Rate");
+        g4.put("name", "Task Completion Rate");
         g4.put("target", 80);
-        g4.put("correct", completedTotal);
+        g4.put("correct", studentsCompletedAny);
         g4.put("total", expected);
-        g4.put("percentage", expected > 0 ? round(completedTotal * 100.0 / expected) : null);
-        g4.put("status", expected == 0 || studentsWithAnyRecord == 0 ? "INSUFFICIENT_DATA" : completedTotal * 100.0 / expected >= 80 ? "ACHIEVED" : "NOT_ACHIEVED");
+        g4.put("percentage", expected > 0 ? round(studentsCompletedAny * 100.0 / expected) : null);
+        g4.put("status", expected == 0 || studentsWithAnyRecord == 0 ? "INSUFFICIENT_DATA" : studentsCompletedAny * 100.0 / expected >= 80 ? "ACHIEVED" : "NOT_ACHIEVED");
         g4.put("eligibleStudents", eligible);
         g4.put("participatingStudents", studentsWithAnyRecord);
         g4.put("noParticipation", eligible - studentsWithAnyRecord);
         g4.put("incomplete", startedTotal);
+        g4.put("activitiesCompleted", completedTotal);
         g4.put("activities", activities);
         g4.put("lastUpdated", lastCompletion);
-        g4.put("evidence", "Game progress records for " + activities.size() + " communication activities per eligible student (" + activities.size() + " x " + eligible + " = " + expected + ")");
+        g4.put("evidence", "Students who finished at least one activity (any game or lesson) out of " + eligible + " eligible students");
         g4.put("limitations", List.of(
-                "Every eligible student is expected to complete each of the " + activities.size() + " activities once in the selected period; an activity a student never opened counts as not completed.",
-                "'Incomplete' here is the number of activities that were started but not finished; they are counted as not completed.",
-                "Completion is read only from game progress records, never from questionnaire answers."));
+                "A student counts as completed after finishing any one activity in the selected period; students who only opened an activity, or never played, count as not completed.",
+                "Quack-a-Mole, Quackman, QuackSlate and lessons are saved only when finished, so their unfinished attempts are not known.",
+                "Kana and vocabulary lesson progress has no date, so it counts only when no date range is selected; lesson quizzes are dated.",
+                "Completion is read only from game and lesson records, never from questionnaire answers."));
         goals.add(g4);
         for (Map<String, Object> g : goals) g.put("areas", areaList(areas.get(String.valueOf(g.get("key")))));
 
@@ -655,7 +698,8 @@ public class SmartGoalsService {
             Map<String, Object> s4 = new LinkedHashMap<>();
             s4.put("correct", row.activitiesCompleted);
             s4.put("total", activities.size());
-            s4.put("percentage", activities.isEmpty() ? null : round(row.activitiesCompleted * 100.0 / activities.size()));
+            s4.put("completedAny", row.activitiesCompleted > 0);
+            s4.put("percentage", activities.isEmpty() ? null : row.activitiesCompleted > 0 ? 100.0 : 0.0);
             s4.put("status", activities.isEmpty() ? "NO_PARTICIPATION" : "MEASURED");
             s4.put("activities", row.activityStatus);
             r.put("SMART4", s4);
@@ -692,6 +736,13 @@ public class SmartGoalsService {
         out.put("audit", Map.of("recordsRead", read, "recordsExcluded", excluded));
         out.put("replyCoachEvaluations", coachEvaluations);
         out.put("dropOff", dropOff(stops));
+        Map<String, Object> completion = new LinkedHashMap<>();
+        completion.put("studentsCompleted", studentsCompletedAny);
+        completion.put("studentsStarted", studentsWithAnyRecord);
+        completion.put("eligibleStudents", eligible);
+        completion.put("percentage", eligible > 0 ? round(studentsCompletedAny * 100.0 / eligible) : null);
+        completion.put("activities", completionActivities);
+        out.put("completion", completion);
         Map<String, Object> cohortSignals = new LinkedHashMap<>();
         for (String k : List.of("incorrect", "retries", "assistedAnswers", "hints", "timeouts", "incompleteActivities")) {
             int sum = 0;
@@ -854,6 +905,130 @@ public class SmartGoalsService {
     private static Instant guidedDay(GuidedPhraseDailyPractice g) {
         if (g.getPracticeDate() == null) return null;
         try { return LocalDate.parse(g.getPracticeDate()).atStartOfDay(ZONE).toInstant(); } catch (Exception e) { return null; }
+    }
+
+    private static String label(String key) {
+        return EXTRA_LABEL.containsKey(key) ? EXTRA_LABEL.get(key) : SOURCE_LABEL.get(key);
+    }
+
+    private static boolean lessonProgressDone(StudentProgress p) {
+        return p != null && (p.isHiragana1() || p.isHiragana2() || p.isHiragana3() || p.isKatakana1() || p.isKatakana2()
+                || p.isKatakana3() || p.isVocab1() || p.isVocab2() || p.isVocab3() || p.isSentence());
+    }
+
+    /** Classic games and lesson quizzes are saved only when finished, so any record in the period is a completion. */
+    private static Instant extraCompletedAt(String key, String email, Instant from, Instant to,
+            Map<String, List<Score>> scoreMap, Map<String, List<LessonQuizAttempt>> quizzes) {
+        Instant best = null;
+        if (key.equals("LESSONS")) {
+            for (LessonQuizAttempt q : quizzes.getOrDefault(email, List.of()))
+                if (q.getSubmittedAt() != null && inPeriod(q.getSubmittedAt(), from, to)) best = earliest(best, q.getSubmittedAt());
+            return best;
+        }
+        for (Score s : scoreMap.getOrDefault(email, List.of())) {
+            Instant at = scoreTime(s);
+            if (key.equalsIgnoreCase(s.getGame()) && at != null && inPeriod(at, from, to)) best = earliest(best, at);
+        }
+        return best;
+    }
+
+    /** Per activity: finished vs unfinished attempts and completion times, only from records that store them. */
+    private static List<Map<String, Object>> completionDetails(List<String> activities, Map<String, StudentRow> cohort, Instant from, Instant to,
+            Map<String, List<SituationalAttempt>> sit, Map<String, List<SituationalRun>> runs, Map<String, List<ReplyCoachAttempt>> coach,
+            Map<String, List<Score>> scoreMap, Map<String, ResponseRushProgress> openRush, Map<String, DialogueRelayProgress> openRelay,
+            Map<String, List<QuackTalkSession>> sessions, Map<String, List<LessonQuizAttempt>> quizzes, Map<String, int[]> studentCounts) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (String key : activities) {
+            int finished = 0, unfinished = 0, excludedLong = 0;
+            boolean unfinishedKnown = true, timeKnown = false;
+            List<Integer> times = new ArrayList<>();
+            for (String email : cohort.keySet()) {
+                switch (key) {
+                    case "RECOGNITION", "EXPRESSION_MATCH", "POLITENESS" -> {
+                        for (SituationalAttempt a : sit.getOrDefault(email, List.of()))
+                            if (key.equals(upper(a.getGameType())) && inPeriod(a.getCompletedAt(), from, to)) { if (a.isCompleted()) finished++; else unfinished++; }
+                        for (SituationalRun r : runs.getOrDefault(email, List.of())) {
+                            String t = upper(r.getGameType());
+                            boolean match = key.equals("RECOGNITION") ? t.equals("RECOGNITION") : key.equals("EXPRESSION_MATCH") && t.startsWith("EXPRESSION_MATCH_LEVEL_");
+                            if (match && inPeriod(r.getUpdatedAt(), from, to)) unfinished++;
+                        }
+                    }
+                    case "REPLY_COACH" -> {
+                        timeKnown = true;
+                        for (ReplyCoachAttempt r : coach.getOrDefault(email, List.of())) {
+                            boolean done = "COMPLETED".equalsIgnoreCase(r.getStatus());
+                            if (done && r.getCompletedAt() != null && inPeriod(r.getCompletedAt(), from, to)) {
+                                finished++;
+                                if (r.getStartedAt() != null) {
+                                    long sec = java.time.Duration.between(r.getStartedAt(), r.getCompletedAt()).getSeconds();
+                                    if (sec > 0 && sec <= MAX_ACTIVE_SECONDS) times.add((int) sec);
+                                    else if (sec > MAX_ACTIVE_SECONDS) excludedLong++;
+                                }
+                            } else if (!done && inPeriod(r.getStartedAt(), from, to)) unfinished++;
+                        }
+                    }
+                    case "RESPONSE_RUSH", "DIALOGUE_RELAY" -> {
+                        String game = key.equals("RESPONSE_RUSH") ? "QUACKRESPONSE_RUSH" : "QUACKRESPONSE_RELAY";
+                        for (Score s : scoreMap.getOrDefault(email, List.of()))
+                            if (s.isCompleted() && game.equalsIgnoreCase(s.getGame()) && inPeriod(scoreTime(s), from, to)) finished++;
+                        if (key.equals("RESPONSE_RUSH")) {
+                            ResponseRushProgress p = openRush.get(email);
+                            if (p != null && !p.isCompleted() && p.getAnswers() != null && !p.getAnswers().isEmpty() && inPeriod(p.getUpdatedAt(), from, to)) unfinished++;
+                        } else {
+                            DialogueRelayProgress p = openRelay.get(email);
+                            if (p != null && inPeriod(p.getUpdatedAt(), from, to)) unfinished++;
+                        }
+                    }
+                    case "TALK_WITH_SUMI", "GUIDED_PHRASE" -> {
+                        timeKnown = true;
+                        for (QuackTalkSession t : sessions.getOrDefault(email, List.of())) {
+                            if (!key.equalsIgnoreCase(t.getRoomType()) || !inPeriod(t.getPracticedAt(), from, to)) continue;
+                            boolean done = key.equals("TALK_WITH_SUMI") ? t.isCompleted() && t.getConversationTurns() > 0 : t.isCompleted();
+                            if (!done) { unfinished++; continue; }
+                            finished++;
+                            int sec = t.getDurationSeconds();
+                            if (sec > 0 && sec <= MAX_ACTIVE_SECONDS) times.add(sec);
+                            else if (sec > MAX_ACTIVE_SECONDS) excludedLong++;
+                        }
+                    }
+                    case "QUACKAMOLE", "QUACKMAN", "QUACKSLATE" -> {
+                        unfinishedKnown = false;
+                        for (Score s : scoreMap.getOrDefault(email, List.of()))
+                            if (key.equalsIgnoreCase(s.getGame()) && inPeriod(scoreTime(s), from, to)) finished++;
+                    }
+                    case "LESSONS" -> {
+                        unfinishedKnown = false;
+                        for (LessonQuizAttempt q : quizzes.getOrDefault(email, List.of()))
+                            if (inPeriod(q.getSubmittedAt(), from, to)) finished++;
+                    }
+                    default -> { }
+                }
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("key", key);
+            m.put("label", label(key));
+            m.put("finished", finished);
+            m.put("unfinished", unfinishedKnown ? unfinished : null);
+            m.put("completionRate", unfinishedKnown && finished + unfinished > 0 ? round(finished * 100.0 / (finished + unfinished)) : null);
+            int[] sc = studentCounts.getOrDefault(key, new int[2]);
+            m.put("studentsCompleted", sc[0]);
+            m.put("studentsStartedOnly", sc[1]);
+            m.put("timeRecorded", timeKnown);
+            m.put("timeSamples", times.size());
+            m.put("timeExcludedLong", excludedLong);
+            if (!times.isEmpty()) {
+                List<Integer> sorted = new ArrayList<>(times);
+                sorted.sort(Integer::compare);
+                int n = sorted.size();
+                double median = n % 2 == 1 ? sorted.get(n / 2) : (sorted.get(n / 2 - 1) + sorted.get(n / 2)) / 2.0;
+                m.put("medianSeconds", round(median));
+                m.put("meanSeconds", round(sorted.stream().mapToInt(Integer::intValue).average().orElse(0)));
+                m.put("minSeconds", sorted.get(0));
+                m.put("maxSeconds", sorted.get(n - 1));
+            }
+            out.add(m);
+        }
+        return out;
     }
 
     private static Set<String> sourcesFor(String module) {

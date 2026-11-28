@@ -279,9 +279,10 @@ class SmartGoalsServiceTest {
 
         Map<String, Object> report = service.report(new SmartGoalsService.Filters(null, null, null, null, null, false));
         Map<String, Object> s4 = goal(report, "SMART4");
-        assertThat(s4.get("correct")).isEqualTo(2);      // Ahiru Rescue + Reply Coach
-        assertThat(s4.get("total")).isEqualTo(16);       // 8 activities x 2 students
-        assertThat(s4.get("percentage")).isEqualTo(12.5);
+        assertThat(s4.get("correct")).isEqualTo(1);      // ana finished an activity; bob never played
+        assertThat(s4.get("total")).isEqualTo(2);        // eligible students
+        assertThat(s4.get("percentage")).isEqualTo(50.0);
+        assertThat(s4.get("activitiesCompleted")).isEqualTo(2); // Ahiru Rescue + Reply Coach
         assertThat(s4.get("status")).isEqualTo("NOT_ACHIEVED");
         assertThat(s4.get("incomplete")).isEqualTo(2);   // Politeness started, Sumi opened
         assertThat(s4.get("noParticipation")).isEqualTo(1);

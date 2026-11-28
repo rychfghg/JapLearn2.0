@@ -352,18 +352,18 @@ public class SmartSurveyService {
         return rows;
     }
 
-    private static String cell(List<String> line, int index) {
+    static String cell(List<String> line, int index) {
         return index < line.size() && line.get(index) != null ? line.get(index).trim() : "";
     }
 
     /** Strip control characters and markup brackets, then cap the length. */
-    private static String clean(String value, int max) {
+    static String clean(String value, int max) {
         if (value == null) return "";
         String v = value.replaceAll("[\\p{Cntrl}<>]", " ").trim();
         return v.length() > max ? v.substring(0, max) : v;
     }
 
-    private static String sha256(String text) {
+    static String sha256(String text) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) {

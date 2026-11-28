@@ -28,6 +28,8 @@ import japlearn.demo.Repository.SmartRefactoringPriorityRepository;
 import japlearn.demo.Repository.UserRepository;
 import japlearn.demo.Service.SmartGoalsService;
 import japlearn.demo.Service.SmartSurveyService;
+import japlearn.demo.Service.ValidationQuestionnaireService;
+import org.springframework.beans.factory.annotation.Autowired;
 
 /** SMART Goals Validation Dashboard. Admin-only (guarded by PortalAuthorizationFilter under /api/admin/). */
 @RestController
@@ -39,6 +41,7 @@ public class AdminSmartGoalsController {
     private final ClassesRepository classes;
     private final UserRepository users;
     private final SmartRefactoringPriorityRepository priorities;
+    @Autowired private ValidationQuestionnaireService questionnaires;
 
     public AdminSmartGoalsController(SmartGoalsService goals, SmartSurveyService surveys,
             ClassesRepository classes, UserRepository users, SmartRefactoringPriorityRepository priorities) {
@@ -57,7 +60,17 @@ public class AdminSmartGoalsController {
             @RequestParam(required = false) String studentId,
             @RequestParam(required = false) String module,
             @RequestParam(defaultValue = "false") boolean includeUnapproved,
-            @RequestParam(required = false) String surveyId) {
+            @RequestParam(required = false) String surveyId,
+            @RequestParam(required = false) String questionnaireId) {
+        // questionnaireId given: only students whose account email matched a Final Validation Questionnaire respondent.
+        if (questionnaireId != null && !questionnaireId.isBlank()) {
+            try {
+                return ResponseEntity.ok(goals.report(new SmartGoalsService.Filters(from, to, classCode, studentId, module, includeUnapproved,
+                        questionnaires.matchedStudentIds(questionnaireId), "SURVEY_MATCHED")));
+            } catch (ResponseStatusException e) {
+                return ResponseEntity.status(e.getStatusCode()).body(Map.of("error", String.valueOf(e.getReason())));
+            }
+        }
         // surveyId given: calculate only for students whose account email matched a respondent in that upload.
         if (surveyId != null && !surveyId.isBlank()) {
             try {
@@ -144,6 +157,32 @@ public class AdminSmartGoalsController {
             @RequestHeader(value = "X-Portal-Token", required = false) String token) {
         try {
             return ResponseEntity.ok(surveys.summary(surveys.upload(request, adminName(token))));
+        } catch (ResponseStatusException e) {
+            return error(e.getReason());
+        }
+    }
+
+    // ---- Final Validation Questionnaire (student and teacher sections, scored by the portal)
+
+    @GetMapping("/questionnaires")
+    public List<Map<String, Object>> listQuestionnaires() {
+        return questionnaires.list();
+    }
+
+    @GetMapping("/questionnaires/{id}")
+    public ResponseEntity<?> getQuestionnaire(@PathVariable String id) {
+        try {
+            return ResponseEntity.ok(questionnaires.get(id));
+        } catch (ResponseStatusException e) {
+            return ResponseEntity.status(e.getStatusCode()).body(Map.of("error", String.valueOf(e.getReason())));
+        }
+    }
+
+    @PostMapping("/questionnaires")
+    public ResponseEntity<?> uploadQuestionnaire(@RequestBody ValidationQuestionnaireService.UploadRequest request,
+            @RequestHeader(value = "X-Portal-Token", required = false) String token) {
+        try {
+            return ResponseEntity.ok(questionnaires.summary(questionnaires.upload(request, adminName(token)), false));
         } catch (ResponseStatusException e) {
             return error(e.getReason());
         }
