@@ -14,6 +14,8 @@ import org.springframework.web.bind.annotation.RestController;
 
 import japlearn.demo.Entity.DialogueRelayProgress;
 import japlearn.demo.Repository.DialogueRelayProgressRepository;
+import japlearn.demo.Repository.ActivityTimingRepository;
+import japlearn.demo.Entity.ActivityTiming;
 import japlearn.demo.Service.EmailInput;
 
 /** Saves the learner's unfinished Dialogue Relay run. Ownership is checked by StudentOwnershipFilter. */
@@ -22,6 +24,8 @@ import japlearn.demo.Service.EmailInput;
 public class DialogueRelayProgressController {
 
     private final DialogueRelayProgressRepository progress;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ActivityTimingRepository timings;
 
     public DialogueRelayProgressController(DialogueRelayProgressRepository progress) {
         this.progress = progress;
@@ -52,7 +56,17 @@ public class DialogueRelayProgressController {
     @DeleteMapping
     public ResponseEntity<?> clear(@RequestParam String email) {
         String normalized = EmailInput.normalize(email);
-        if (normalized != null) progress.deleteByEmailIgnoreCase(normalized);
+        if (normalized != null) {
+            // Completion time for the SMART Goals table only; the clear always goes ahead.
+            if (timings != null) {
+                try {
+                    progress.findByEmailIgnoreCase(normalized)
+                            .filter(p -> p.getStartedAt() != null && p.getAnswered() > 0)
+                            .ifPresent(p -> timings.save(new ActivityTiming(normalized.toLowerCase(Locale.ROOT), "DIALOGUE_RELAY", p.getStartedAt(), Instant.now())));
+                } catch (RuntimeException ignored) { }
+            }
+            progress.deleteByEmailIgnoreCase(normalized);
+        }
         return ResponseEntity.ok(Map.of("cleared", true));
     }
 

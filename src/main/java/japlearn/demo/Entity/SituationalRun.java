@@ -28,6 +28,10 @@ public class SituationalRun {
     public java.util.List<ExpressionQuestionResult> getQuestionResults() { return questionResults; }
     public void setQuestionResults(java.util.List<ExpressionQuestionResult> value) { questionResults = value; }
     private Instant updatedAt = Instant.now();
+    /** Set by the server when the run is first saved; used only for completion times. */
+    private Instant startedAt;
+    public Instant getStartedAt() { return startedAt; }
+    public void setStartedAt(Instant value) { startedAt = value; }
 
     public String getId() { return id; }
     public void setId(String id) { this.id = id; }

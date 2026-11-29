@@ -36,6 +36,8 @@ import japlearn.demo.Entity.SituationalRun;
 import japlearn.demo.Entity.LessonQuizAttempt;
 import japlearn.demo.Entity.StudentProgress;
 import japlearn.demo.Repository.LessonQuizAttemptRepository;
+import japlearn.demo.Repository.ActivityTimingRepository;
+import japlearn.demo.Entity.ActivityTiming;
 import japlearn.demo.Repository.StudentProgressRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import japlearn.demo.Repository.ClassesRepository;
@@ -121,6 +123,7 @@ public class SmartGoalsService {
     private final SituationalQuestionRepository situationalQuestions;
     @Autowired(required = false) private LessonQuizAttemptRepository lessonQuizzes;
     @Autowired(required = false) private StudentProgressRepository studentProgress;
+    @Autowired(required = false) private ActivityTimingRepository activityTimings;
 
     public SmartGoalsService(UserRepository users, StudentRepository students, ClassesRepository classes,
             SituationalAttemptRepository situational, ReplyCoachAttemptRepository replyCoach, ScoreRepository scores,
@@ -642,8 +645,12 @@ public class SmartGoalsService {
             if (row.activitiesCompleted > 0) studentsCompletedAny++;
         }
         int expected = cohort.size();
+        Map<String, List<ActivityTiming>> timingByStudent = new LinkedHashMap<>();
+        if (activityTimings != null)
+            for (ActivityTiming t : activityTimings.findAll())
+                if (t.getEmail() != null) timingByStudent.computeIfAbsent(t.getEmail().trim().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(t);
         List<Map<String, Object>> completionActivities = completionDetails(activities, cohort, from, to, sitByStudent, runsByStudent,
-                coachAll, scoresByStudent, openRush, openRelay, sessionsAll, quizByStudent, studentCounts);
+                coachAll, scoresByStudent, openRush, openRelay, sessionsAll, quizByStudent, studentCounts, timingByStudent);
 
         // ---- cohort totals
         int eligible = cohort.size();
@@ -936,7 +943,8 @@ public class SmartGoalsService {
     private static List<Map<String, Object>> completionDetails(List<String> activities, Map<String, StudentRow> cohort, Instant from, Instant to,
             Map<String, List<SituationalAttempt>> sit, Map<String, List<SituationalRun>> runs, Map<String, List<ReplyCoachAttempt>> coach,
             Map<String, List<Score>> scoreMap, Map<String, ResponseRushProgress> openRush, Map<String, DialogueRelayProgress> openRelay,
-            Map<String, List<QuackTalkSession>> sessions, Map<String, List<LessonQuizAttempt>> quizzes, Map<String, int[]> studentCounts) {
+            Map<String, List<QuackTalkSession>> sessions, Map<String, List<LessonQuizAttempt>> quizzes, Map<String, int[]> studentCounts,
+            Map<String, List<ActivityTiming>> timingMap) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (String key : activities) {
             int finished = 0, unfinished = 0, excludedLong = 0;
@@ -945,8 +953,15 @@ public class SmartGoalsService {
             for (String email : cohort.keySet()) {
                 switch (key) {
                     case "RECOGNITION", "EXPRESSION_MATCH", "POLITENESS" -> {
+                        timeKnown = true;
                         for (SituationalAttempt a : sit.getOrDefault(email, List.of()))
-                            if (key.equals(upper(a.getGameType())) && inPeriod(a.getCompletedAt(), from, to)) { if (a.isCompleted()) finished++; else unfinished++; }
+                            if (key.equals(upper(a.getGameType())) && inPeriod(a.getCompletedAt(), from, to)) {
+                                if (!a.isCompleted()) { unfinished++; continue; }
+                                finished++;
+                                Instant start = key.equals("POLITENESS") ? startFromRunId(a.getClientAttemptId(), "pol-")
+                                        : matchedStart(timingMap.get(email), key, a.getCompletedAt());
+                                excludedLong += addTime(times, start, a.getCompletedAt());
+                            }
                         for (SituationalRun r : runs.getOrDefault(email, List.of())) {
                             String t = upper(r.getGameType());
                             boolean match = key.equals("RECOGNITION") ? t.equals("RECOGNITION") : key.equals("EXPRESSION_MATCH") && t.startsWith("EXPRESSION_MATCH_LEVEL_");
@@ -969,8 +984,14 @@ public class SmartGoalsService {
                     }
                     case "RESPONSE_RUSH", "DIALOGUE_RELAY" -> {
                         String game = key.equals("RESPONSE_RUSH") ? "QUACKRESPONSE_RUSH" : "QUACKRESPONSE_RELAY";
+                        timeKnown = true;
                         for (Score s : scoreMap.getOrDefault(email, List.of()))
-                            if (s.isCompleted() && game.equalsIgnoreCase(s.getGame()) && inPeriod(scoreTime(s), from, to)) finished++;
+                            if (s.isCompleted() && game.equalsIgnoreCase(s.getGame()) && inPeriod(scoreTime(s), from, to)) {
+                                finished++;
+                                Instant start = key.equals("RESPONSE_RUSH") ? startFromRunId(s.getClientAttemptId(), "rush-")
+                                        : matchedStart(timingMap.get(email), key, scoreTime(s));
+                                excludedLong += addTime(times, start, scoreTime(s));
+                            }
                         if (key.equals("RESPONSE_RUSH")) {
                             ResponseRushProgress p = openRush.get(email);
                             if (p != null && !p.isCompleted() && p.getAnswers() != null && !p.getAnswers().isEmpty() && inPeriod(p.getUpdatedAt(), from, to)) unfinished++;
@@ -1029,6 +1050,38 @@ public class SmartGoalsService {
             out.add(m);
         }
         return out;
+    }
+
+    /** Adds end - start seconds when both are known; returns 1 when the run is over the active-play limit (left out). */
+    private static int addTime(List<Integer> times, Instant start, Instant end) {
+        if (start == null || end == null) return 0;
+        long sec = java.time.Duration.between(start, end).getSeconds();
+        if (sec > MAX_ACTIVE_SECONDS) return 1;
+        if (sec > 0) times.add((int) sec);
+        return 0;
+    }
+
+    /** Start time encoded in the app's run id ("pol-<epoch ms>-..." or "rush-<epoch ms>-..."). */
+    private static Instant startFromRunId(String id, String prefix) {
+        if (id == null || !id.startsWith(prefix)) return null;
+        try {
+            return Instant.ofEpochMilli(Long.parseLong(id.substring(prefix.length()).split("-", 2)[0]));
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Start of the timing record whose finish is closest to this result, within 10 minutes. */
+    private static Instant matchedStart(List<ActivityTiming> list, String activity, Instant end) {
+        if (list == null || end == null) return null;
+        ActivityTiming best = null;
+        long bestGap = 600;
+        for (ActivityTiming t : list) {
+            if (!activity.equals(t.getActivity()) || t.getStartedAt() == null || t.getFinishedAt() == null) continue;
+            long gap = Math.abs(java.time.Duration.between(t.getFinishedAt(), end).getSeconds());
+            if (gap <= bestGap) { bestGap = gap; best = t; }
+        }
+        return best == null ? null : best.getStartedAt();
     }
 
     private static Set<String> sourcesFor(String module) {

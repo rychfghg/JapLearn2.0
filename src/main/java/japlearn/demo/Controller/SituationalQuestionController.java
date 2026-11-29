@@ -35,6 +35,8 @@ import japlearn.demo.Entity.SituationalRun;
 import japlearn.demo.Repository.SituationalAttemptRepository;
 import japlearn.demo.Repository.SituationalQuestionRepository;
 import japlearn.demo.Repository.SituationalRunRepository;
+import japlearn.demo.Repository.ActivityTimingRepository;
+import japlearn.demo.Entity.ActivityTiming;
 
 @RestController
 @RequestMapping("/api/situational")
@@ -42,6 +44,8 @@ public class SituationalQuestionController {
     private final SituationalQuestionRepository questions;
     private final SituationalAttemptRepository attempts;
     private final SituationalRunRepository runs;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ActivityTimingRepository timings;
     @org.springframework.beans.factory.annotation.Autowired
     private japlearn.demo.Service.StudentAuthorizationService studentAuth;
     private final GridFsTemplate gridFsTemplate;
@@ -194,9 +198,14 @@ public class SituationalQuestionController {
                 || run.getGameType() == null || run.getGameType().isBlank()) {
             return ResponseEntity.badRequest().build();
         }
-        runs.findByEmailIgnoreCaseAndGameTypeIgnoreCase(run.getEmail(), run.getGameType())
-                .ifPresent(existing -> run.setId(existing.getId()));
-        run.setUpdatedAt(Instant.now());
+        var existingRun = runs.findByEmailIgnoreCaseAndGameTypeIgnoreCase(run.getEmail(), run.getGameType());
+        existingRun.ifPresent(existing -> run.setId(existing.getId()));
+        // Start time for completion times only: kept while the run moves forward, reset when it starts over.
+        Instant now = Instant.now();
+        run.setStartedAt(existingRun
+                .filter(existing -> existing.getStartedAt() != null && run.getQuestionIndex() >= existing.getQuestionIndex())
+                .map(SituationalRun::getStartedAt).orElse(now));
+        run.setUpdatedAt(now);
         return ResponseEntity.ok(runs.save(run));
     }
 
@@ -206,8 +215,24 @@ public class SituationalQuestionController {
             @RequestParam(defaultValue = "RECOGNITION") String gameType,
             @org.springframework.web.bind.annotation.RequestHeader(value = "X-Student-Token", required = false) String token) {
         studentAuth.requireOwnStudent(email, token);
+        recordTiming(email, gameType);
         runs.deleteByEmailIgnoreCaseAndGameTypeIgnoreCase(email, gameType);
         return ResponseEntity.noContent().build();
+    }
+
+    /** Saves the run's start and end time before it is cleared. Never blocks or changes the clear itself. */
+    private void recordTiming(String email, String gameType) {
+        if (timings == null || email == null || gameType == null) return;
+        try {
+            String g = gameType.trim().toUpperCase(java.util.Locale.ROOT);
+            String activity = g.equals("RECOGNITION") ? "RECOGNITION" : g.startsWith("EXPRESSION_MATCH") ? "EXPRESSION_MATCH" : null;
+            if (activity == null) return;
+            runs.findByEmailIgnoreCaseAndGameTypeIgnoreCase(email, gameType)
+                    .filter(run -> run.getStartedAt() != null)
+                    .ifPresent(run -> timings.save(new ActivityTiming(email.trim().toLowerCase(java.util.Locale.ROOT), activity, run.getStartedAt(), Instant.now())));
+        } catch (RuntimeException ignored) {
+            // Timing is optional evaluation data; the learner's run is cleared either way.
+        }
     }
 
     @GetMapping("/expression-match/progress")
