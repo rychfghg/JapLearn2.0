@@ -89,7 +89,7 @@ public class ValidationQuestionnaireService {
             ValidationQuestionnaire.Row row = new ValidationQuestionnaire.Row();
             row.setRowNumber(r + 1);
             String role = SmartSurveyService.cell(line, roleCol).trim();
-            row.setRole(role.toLowerCase(Locale.ROOT).startsWith("teach") ? "TEACHER" : "STUDENT");
+            row.setRole(isTeacherRole(role) ? "TEACHER" : "STUDENT");
             for (Integer c : keep) row.getAnswers().add(SmartSurveyService.clean(SmartSurveyService.cell(line, c), 3000));
 
             String raw = null;
@@ -172,6 +172,12 @@ public class ValidationQuestionnaireService {
 
     private ValidationQuestionnaire find(String id) {
         return repo.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Questionnaire upload not found."));
+    }
+
+    /** "Teacher", "Nihongo / Japanese Instructor", "Professor", etc. Anything else is a student. */
+    static boolean isTeacherRole(String role) {
+        String r = role == null ? "" : role.toLowerCase(Locale.ROOT);
+        return r.contains("teach") || r.contains("instructor") || r.contains("professor") || r.contains("faculty");
     }
 
     private static ResponseStatusException bad(String message) {
