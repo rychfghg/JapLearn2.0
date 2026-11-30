@@ -642,7 +642,7 @@ public class SmartGoalsService {
                 row.activityStatus.add(item);
             }
             if (any) studentsWithAnyRecord++;
-            if (row.activitiesCompleted > 0) studentsCompletedAny++;
+if (row.activitiesCompleted > 0) studentsCompletedAny++;
         }
         int expected = cohort.size();
         Map<String, List<ActivityTiming>> timingByStudent = new LinkedHashMap<>();
